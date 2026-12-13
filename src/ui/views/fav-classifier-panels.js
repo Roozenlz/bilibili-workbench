@@ -243,13 +243,22 @@ export function mountFavAiPanel(panel, { view, getOwner, onRefreshFolders, onDat
         format: 'csv',
         controller,
         includeTags: el('tags').checked,
+        resume: true,
+        partialOnError: true,
+        onRateLimit: ({ waitMs, page }) => {
+          progress.update(`触发 B 站限流，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
+        },
         onProgress: ({ folderTitle, videoCurrent, videoTotal }) => {
           progress.update(`读取 ${folderTitle || '视频标签'} ${videoCurrent}/${videoTotal}`, videoCurrent, videoTotal);
         },
       });
       await controller.waitIfPaused();
       downloadTextFile(file.filename, file.content, file.mime);
-      showToast(`已导出全部收藏夹 → ${file.filename}`, 'success');
+      if (file.partial) {
+        showToast(`导出中断，已保存已获取的 ${file.videoCount} 条到 ${file.filename}，稍后可重试续传`, 'warn', 6000);
+      } else {
+        showToast(`已导出全部收藏夹 → ${file.filename}`, 'success');
+      }
       return;
     }
     const { videos } = await getFavVideos(scope, {
@@ -277,13 +286,22 @@ export function mountFavAiPanel(panel, { view, getOwner, onRefreshFolders, onDat
         format: 'json',
         controller,
         includeTags: el('tags').checked,
+        resume: true,
+        partialOnError: true,
+        onRateLimit: ({ waitMs, page }) => {
+          progress.update(`触发 B 站限流，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
+        },
         onProgress: ({ folderTitle, videoCurrent, videoTotal }) => {
           progress.update(`读取 ${folderTitle || '视频标签'} ${videoCurrent}/${videoTotal}`, videoCurrent, videoTotal);
         },
       });
       await controller.waitIfPaused();
       downloadTextFile(file.filename, file.content, file.mime);
-      showToast(`已导出全部收藏夹 → ${file.filename}`, 'success');
+      if (file.partial) {
+        showToast(`导出中断，已保存已获取的 ${file.videoCount} 条到 ${file.filename}，稍后可重试续传`, 'warn', 6000);
+      } else {
+        showToast(`已导出全部收藏夹 → ${file.filename}`, 'success');
+      }
       return;
     }
     const { info, videos } = await getFavVideos(scope, {

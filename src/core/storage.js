@@ -8,6 +8,7 @@ export const WBI_KEY = 'bsm:wbi';
 export const UNFOLLOW_HISTORY_KEY = 'bsm:unfollow_history';
 export const UNFOLLOW_HISTORY_MAX = 200;
 export const VIDEO_CACHE_LS_KEY = 'bsm_fav_video_cache_v1';
+export const FAV_EXPORT_CACHE_KEY = 'bsm:fav_export_cache'; // resumable all-folders export progress
 export const TAG_CACHE_LS_KEY = 'bsm_fav_tag_cache_v1';
 export const UP_EXTENDED_CACHE_LS_KEY = 'bsm_up_extended_cache_v1';
 export const FOLLOW_CACHE_LS_PREFIX = 'bsm_follow_cache_';
@@ -414,6 +415,49 @@ function createJsonLocalCache(lsKey) {
 export const videoDetailCache = createJsonLocalCache(VIDEO_CACHE_LS_KEY);
 export const tagCache = createJsonLocalCache(TAG_CACHE_LS_KEY);
 export const upExtendedCache = createJsonLocalCache(UP_EXTENDED_CACHE_LS_KEY);
+
+// Durable, incremental progress for "export all favourites". GM storage is used
+// first (no 5 MB localStorage quota), falling back to memory in Node/tests.
+// Shape: { folders: [{ id, title, pages: { [pn]: [media, ...] } }], savedAt }
+export const favExportCache = {
+  get() {
+    const raw = gmStore.get(FAV_EXPORT_CACHE_KEY, null);
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.folders)) return null;
+    return raw;
+  },
+  set(payload) {
+    gmStore.set(FAV_EXPORT_CACHE_KEY, payload);
+    return payload;
+  },
+  clear() {
+    gmStore.del(FAV_EXPORT_CACHE_KEY);
+  },
+  // Merge one fetched page into the cache. Re-fetching a page after a retry
+  // overwrites its slot, so a resumed run never duplicates records.
+  putPage(folderId, folderTitle, pn, medias) {
+    const payload = this.get() || { folders: [], savedAt: Date.now() };
+    let folder = payload.folders.find((f) => String(f.id) === String(folderId));
+    if (!folder) {
+      folder = { id: String(folderId), title: folderTitle || '', pages: {} };
+      payload.folders.push(folder);
+    }
+    folder.title = folderTitle || folder.title;
+    folder.pages = folder.pages || {};
+    folder.pages[String(pn)] = medias;
+    payload.savedAt = Date.now();
+    this.set(payload);
+    return payload;
+  },
+  getPages(folderId) {
+    const payload = this.get();
+    if (!payload) return null;
+    const folder = payload.folders.find((f) => String(f.id) === String(folderId));
+    if (!folder || !folder.pages) return null;
+    return Object.keys(folder.pages)
+      .map((pn) => ({ pn: Number(pn), medias: folder.pages[pn] }))
+      .sort((a, b) => a.pn - b.pn);
+  },
+};
 
 export const followCacheStore = {
   get(uid) {

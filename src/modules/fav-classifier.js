@@ -51,7 +51,11 @@ export async function fetchFavPage(mediaId, pn = 1, ps = 20, tid = 0) {
     `https://api.bilibili.com/x/v3/fav/resource/list?media_id=${encodeURIComponent(mediaId)}&pn=${pn}&ps=${ps}&order=mtime&type=0${tidParam}&platform=web`,
   );
   if (Number(res?.code) !== 0) {
-    throw new Error(res?.message || `读取收藏夹第 ${pn} 页失败 (code=${res?.code})`);
+    const code = Number(res?.code);
+    const err = new Error(res?.message || `读取收藏夹第 ${pn} 页失败 (code=${code})`);
+    // B 站风控常以 HTTP 200 + 业务码返回；标记后 retryOperation 才能做退避重试。
+    if (code === -412 || code === -352 || code === -509 || code === -799) err.rateLimited = true;
+    throw err;
   }
   return {
     info: res?.data?.info || null,
@@ -220,7 +224,18 @@ export async function enrichZonesByPartitions(
 
 export async function getFavVideos(
   mediaId,
-  { pageSize = 20, maxCount = Infinity, controller = null, onProgress = null } = {},
+  {
+    pageSize = 20,
+    maxCount = Infinity,
+    controller = null,
+    onProgress = null,
+    cache = null,          // favExportCache-like: { getPages, putPage }
+    resume = false,        // reuse cached pages before fetching new ones
+    rateLimitRetries = 6,  // long-export friendly: 2s,4s,8s,16s,30s,30s
+    rateLimitBackoff = 2000,
+    maxRateLimitBackoff = 30000,
+    onRateLimit = null,
+  } = {},
 ) {
   const videos = [];
   let pn = 1;
@@ -228,9 +243,37 @@ export async function getFavVideos(
   let total = 0;
   let info = null;
 
+  // Pages already downloaded in a previous (failed) run are reused so a 412
+  // never forces the user to start over from page 1.
+  const cachedPages = resume && cache ? (cache.getPages(mediaId) || []) : [];
+  const cachedByPn = new Map(cachedPages.map(({ pn: n, medias }) => [n, medias]));
+  let usingCache = cachedByPn.size > 0;
+
   while (hasMore && videos.length < maxCount) {
     if (controller) await controller.waitIfPaused();
-    const page = await retryOperation(() => fetchFavPage(mediaId, pn, pageSize));
+
+    let page;
+    if (usingCache && cachedByPn.has(pn)) {
+      const medias = cachedByPn.get(pn);
+      page = { medias, hasMore: true, info: null, fromCache: true };
+    } else {
+      if (usingCache) usingCache = false; // first uncached page switches to network
+      page = await retryOperation(() => fetchFavPage(mediaId, pn, pageSize), {
+        retries: 3,
+        rateLimitRetries,
+        rateLimitBackoff,
+        maxRateLimitBackoff,
+        retryOnRateLimit: true,
+        onRetry: ({ error, attempt, waitMs, rateLimited }) => {
+          if (onRateLimit) onRateLimit({ error, attempt, waitMs, rateLimited, page: pn });
+        },
+      });
+      // Persist each page immediately: a later failure can never discard it.
+      if (cache) {
+        try { cache.putPage(mediaId, '', pn, page.medias); } catch { /* cache must not break export */ }
+      }
+    }
+
     if (pn === 1 && page.info) {
       info = page.info;
       total = Number(page.info.media_count) || 0;
@@ -241,11 +284,11 @@ export async function getFavVideos(
       videos.push(item);
     }
     if (onProgress) {
-      onProgress({ current: videos.length, total: total || videos.length, page: pn });
+      onProgress({ current: videos.length, total: total || videos.length, page: pn, fromCache: Boolean(page.fromCache) });
     }
     hasMore = page.hasMore && videos.length < maxCount;
     pn++;
-    if (hasMore) await randomSleep(280, 500);
+    if (hasMore && !page.fromCache) await randomSleep(280, 500);
   }
 
   return {
@@ -253,6 +296,7 @@ export async function getFavVideos(
     info,
     total: total || videos.length,
     completed: !hasMore,
+    resumedPages: cachedPages.length,
   };
 }
 

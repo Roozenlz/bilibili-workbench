@@ -722,10 +722,22 @@ export function mountFavManagerView(view, { getOwner, setHeaderTabs, setHeaderAc
     el(format).onclick = () => runFavoritesTask('导出全部收藏夹', async (controller, progress) => {
       const file = await exportAllFolders({
         mid: await getOwner(), format, includeTags: el('tags').checked, controller,
-        onProgress: ({ folderTitle, videoCurrent, videoTotal }) => progress.update(folderTitle || '读取标签', videoCurrent, videoTotal),
+        resume: true,
+        partialOnError: true,
+        onRateLimit: ({ waitMs, page }) => {
+          progress.update(`触发 B 站限流，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
+        },
+        onProgress: ({ folderTitle, videoCurrent, videoTotal, fromCache }) => {
+          progress.update(`${fromCache ? '续传缓存 · ' : ''}${folderTitle || '读取标签'}`, videoCurrent, videoTotal);
+        },
       });
       await controller.waitIfPaused();
       downloadTextFile(file.filename, file.content, file.mime);
+      if (file.partial) {
+        showToast(`导出中断，已保存已获取的 ${file.videoCount} 条到 ${file.filename}，稍后可重试续传`, 'warn', 6000);
+      } else {
+        showToast(`已导出全部收藏夹 → ${file.filename}`, 'success');
+      }
     });
   }
 

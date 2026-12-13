@@ -83,19 +83,58 @@ export function isRateLimitError(err) {
   return /HTTP\s*(412|429)\b|code=(-412|-352|-509|-799)|风控|限流|过于频繁/i.test(msg);
 }
 
-export async function retryOperation(fn, { retries = 3, minDelay = 300, maxDelay = 1200, shouldRetry = null } = {}) {
+// Retry helper with rate-limit aware backoff.
+// Previously this bailed out immediately on 412/429 (and on business codes such as
+// -412/-352/-509), which made large favourites exports fail on the first wall hit.
+// Rate-limit errors now get exponential backoff with an optional longer "cooldown"
+// window (B 站 usually lifts the wall after 1~3 minutes), while other errors keep
+// the original short retry behaviour.
+export async function retryOperation(
+  fn,
+  {
+    retries = 3,
+    minDelay = 300,
+    maxDelay = 1200,
+    shouldRetry = null,
+    rateLimitRetries = null,   // defaults to retries; set higher for long exports
+    rateLimitBackoff = 2000,   // initial delay for rate-limit attempts
+    maxRateLimitBackoff = 30000,
+    onRetry = null,            // ({ error, attempt, waitMs, rateLimited }) => void
+    retryOnRateLimit = false,  // opt-in: only the export path wants to ride out a 412 wall
+  } = {},
+) {
   let attempt = 0;
+  let rateLimitAttempts = 0;
+  let plainAttempts = 0;
+  const limitRetries = rateLimitRetries == null ? retries : rateLimitRetries;
   while (true) {
     try {
       return await fn(attempt);
     } catch (err) {
       if (err && err.message === 'TASK_CANCELLED') throw err;
-      if (!shouldRetry && isRateLimitError(err)) throw err;
+      const rateLimited = isRateLimitError(err);
+      if (rateLimited) rateLimitAttempts++;
+      else plainAttempts++;
       attempt++;
-      if (attempt > retries || (shouldRetry && !shouldRetry(err, attempt))) {
-        throw err;
+
+      // Circuit-breaker callers (detail/zone enrichment) intentionally bail out on 412.
+      if (rateLimited && !retryOnRateLimit) throw err;
+      // shouldRetry, when supplied, stays authoritative (used by existing callers).
+      if (shouldRetry && !shouldRetry(err, attempt)) throw err;
+      if (rateLimited ? rateLimitAttempts > limitRetries : plainAttempts > retries) throw err;
+
+      let waitMs;
+      if (rateLimited) {
+        waitMs = Math.min(maxRateLimitBackoff, rateLimitBackoff * (2 ** (rateLimitAttempts - 1)));
+        // Small jitter to avoid a thundering herd when several tabs retry together.
+        waitMs += Math.floor(Math.random() * Math.min(500, waitMs / 4 + 1));
+      } else {
+        waitMs = minDelay + Math.floor(Math.random() * Math.max(0, maxDelay - minDelay + 1));
       }
-      await randomSleep(minDelay, maxDelay);
+      if (onRetry) {
+        try { onRetry({ error: err, attempt, waitMs, rateLimited }); } catch { /* observer must not break retry */ }
+      }
+      if (waitMs > 0) await sleep(waitMs);
     }
   }
 }
