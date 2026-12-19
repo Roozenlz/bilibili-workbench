@@ -245,11 +245,12 @@ export function mountFavAiPanel(panel, { view, getOwner, onRefreshFolders, onDat
         includeTags: el('tags').checked,
         resume: true,
         partialOnError: true,
-        onRateLimit: ({ waitMs, page }) => {
-          progress.update(`触发 B 站限流，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
+        onRateLimit: ({ waitMs, page, rateLimited }) => {
+          const reason = rateLimited ? '触发 B 站限流' : '网络请求失败';
+          progress.update(`${reason}，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
         },
-        onProgress: ({ folderTitle, videoCurrent, videoTotal }) => {
-          progress.update(`读取 ${folderTitle || '视频标签'} ${videoCurrent}/${videoTotal}`, videoCurrent, videoTotal);
+        onProgress: ({ folderTitle, videoCurrent, videoTotal, fromCache }) => {
+          progress.update(`${fromCache ? '续传缓存 · ' : ''}读取 ${folderTitle || '视频标签'} ${videoCurrent}/${videoTotal}`, videoCurrent, videoTotal);
         },
       });
       await controller.waitIfPaused();
@@ -288,11 +289,12 @@ export function mountFavAiPanel(panel, { view, getOwner, onRefreshFolders, onDat
         includeTags: el('tags').checked,
         resume: true,
         partialOnError: true,
-        onRateLimit: ({ waitMs, page }) => {
-          progress.update(`触发 B 站限流，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
+        onRateLimit: ({ waitMs, page, rateLimited }) => {
+          const reason = rateLimited ? '触发 B 站限流' : '网络请求失败';
+          progress.update(`${reason}，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
         },
-        onProgress: ({ folderTitle, videoCurrent, videoTotal }) => {
-          progress.update(`读取 ${folderTitle || '视频标签'} ${videoCurrent}/${videoTotal}`, videoCurrent, videoTotal);
+        onProgress: ({ folderTitle, videoCurrent, videoTotal, fromCache }) => {
+          progress.update(`${fromCache ? '续传缓存 · ' : ''}读取 ${folderTitle || '视频标签'} ${videoCurrent}/${videoTotal}`, videoCurrent, videoTotal);
         },
       });
       await controller.waitIfPaused();

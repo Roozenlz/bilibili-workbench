@@ -89,6 +89,21 @@ export function isRateLimitError(err) {
 // Rate-limit errors now get exponential backoff with an optional longer "cooldown"
 // window (B 站 usually lifts the wall after 1~3 minutes), while other errors keep
 // the original short retry behaviour.
+async function sleepWithController(ms, controller = null) {
+  if (ms <= 0) return;
+  if (!controller) {
+    await sleep(ms);
+    return;
+  }
+  const deadline = Date.now() + ms;
+  while (true) {
+    await controller.waitIfPaused();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    await sleep(Math.min(200, remaining));
+  }
+}
+
 export async function retryOperation(
   fn,
   {
@@ -101,6 +116,7 @@ export async function retryOperation(
     maxRateLimitBackoff = 30000,
     onRetry = null,            // ({ error, attempt, waitMs, rateLimited }) => void
     retryOnRateLimit = false,  // opt-in: only the export path wants to ride out a 412 wall
+    controller = null,
   } = {},
 ) {
   let attempt = 0;
@@ -134,7 +150,7 @@ export async function retryOperation(
       if (onRetry) {
         try { onRetry({ error: err, attempt, waitMs, rateLimited }); } catch { /* observer must not break retry */ }
       }
-      if (waitMs > 0) await sleep(waitMs);
+      if (waitMs > 0) await sleepWithController(waitMs, controller);
     }
   }
 }

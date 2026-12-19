@@ -225,6 +225,7 @@ export async function enrichZonesByPartitions(
 export async function getFavVideos(
   mediaId,
   {
+    folderTitle = '',
     pageSize = 20,
     maxCount = Infinity,
     controller = null,
@@ -264,13 +265,14 @@ export async function getFavVideos(
         rateLimitBackoff,
         maxRateLimitBackoff,
         retryOnRateLimit: true,
+        controller,
         onRetry: ({ error, attempt, waitMs, rateLimited }) => {
           if (onRateLimit) onRateLimit({ error, attempt, waitMs, rateLimited, page: pn });
         },
       });
       // Persist each page immediately: a later failure can never discard it.
       if (cache) {
-        try { cache.putPage(mediaId, '', pn, page.medias); } catch { /* cache must not break export */ }
+        try { cache.putPage(mediaId, folderTitle, pn, page.medias); } catch { /* cache must not break export */ }
       }
     }
 

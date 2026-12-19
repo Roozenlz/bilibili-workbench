@@ -418,7 +418,9 @@ export const upExtendedCache = createJsonLocalCache(UP_EXTENDED_CACHE_LS_KEY);
 
 // Durable, incremental progress for "export all favourites". GM storage is used
 // first (no 5 MB localStorage quota), falling back to memory in Node/tests.
-// Shape: { folders: [{ id, title, pages: { [pn]: [media, ...] } }], savedAt }
+// Shape: { mid, pageSize, savedAt, folders: [{ id, title, pages: { [pn]: [media, ...] } }] }
+export const FAV_EXPORT_CACHE_TTL = 24 * 60 * 60 * 1000;
+
 export const favExportCache = {
   get() {
     const raw = gmStore.get(FAV_EXPORT_CACHE_KEY, null);
@@ -432,10 +434,36 @@ export const favExportCache = {
   clear() {
     gmStore.del(FAV_EXPORT_CACHE_KEY);
   },
+  isCompatible(raw, { mid = '', pageSize = null, maxAgeMs = FAV_EXPORT_CACHE_TTL } = {}) {
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.folders)) return false;
+    if (maxAgeMs > 0 && (!raw.savedAt || Date.now() - Number(raw.savedAt) > maxAgeMs)) return false;
+    const expectedMid = mid == null ? '' : String(mid);
+    const cachedMid = raw.mid == null ? '' : String(raw.mid);
+    if (expectedMid && cachedMid !== expectedMid) return false;
+    if (!expectedMid && cachedMid) return false;
+    if (pageSize != null && Number(raw.pageSize) !== Number(pageSize)) return false;
+    return true;
+  },
   // Merge one fetched page into the cache. Re-fetching a page after a retry
   // overwrites its slot, so a resumed run never duplicates records.
-  putPage(folderId, folderTitle, pn, medias) {
-    const payload = this.get() || { folders: [], savedAt: Date.now() };
+  putPage(folderId, folderTitle, pn, medias, meta = null) {
+    const mid = meta?.mid == null ? '' : String(meta.mid);
+    const pageSize = meta?.pageSize == null ? null : Number(meta.pageSize);
+    let payload = this.get();
+    const mismatch = payload && (
+      (meta && !this.isCompatible(payload, { mid, pageSize }))
+    );
+    if (!payload || mismatch) {
+      payload = {
+        mid,
+        pageSize,
+        savedAt: Date.now(),
+        folders: [],
+      };
+    } else if (meta) {
+      payload.mid = mid;
+      payload.pageSize = pageSize;
+    }
     let folder = payload.folders.find((f) => String(f.id) === String(folderId));
     if (!folder) {
       folder = { id: String(folderId), title: folderTitle || '', pages: {} };

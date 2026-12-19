@@ -972,7 +972,9 @@ const upExtendedCache = createJsonLocalCache(UP_EXTENDED_CACHE_LS_KEY);
 
 // Durable, incremental progress for "export all favourites". GM storage is used
 // first (no 5 MB localStorage quota), falling back to memory in Node/tests.
-// Shape: { folders: [{ id, title, pages: { [pn]: [media, ...] } }], savedAt }
+// Shape: { mid, pageSize, savedAt, folders: [{ id, title, pages: { [pn]: [media, ...] } }] }
+const FAV_EXPORT_CACHE_TTL = 24 * 60 * 60 * 1000;
+
 const favExportCache = {
   get() {
     const raw = gmStore.get(FAV_EXPORT_CACHE_KEY, null);
@@ -986,10 +988,36 @@ const favExportCache = {
   clear() {
     gmStore.del(FAV_EXPORT_CACHE_KEY);
   },
+  isCompatible(raw, { mid = '', pageSize = null, maxAgeMs = FAV_EXPORT_CACHE_TTL } = {}) {
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.folders)) return false;
+    if (maxAgeMs > 0 && (!raw.savedAt || Date.now() - Number(raw.savedAt) > maxAgeMs)) return false;
+    const expectedMid = mid == null ? '' : String(mid);
+    const cachedMid = raw.mid == null ? '' : String(raw.mid);
+    if (expectedMid && cachedMid !== expectedMid) return false;
+    if (!expectedMid && cachedMid) return false;
+    if (pageSize != null && Number(raw.pageSize) !== Number(pageSize)) return false;
+    return true;
+  },
   // Merge one fetched page into the cache. Re-fetching a page after a retry
   // overwrites its slot, so a resumed run never duplicates records.
-  putPage(folderId, folderTitle, pn, medias) {
-    const payload = this.get() || { folders: [], savedAt: Date.now() };
+  putPage(folderId, folderTitle, pn, medias, meta = null) {
+    const mid = meta?.mid == null ? '' : String(meta.mid);
+    const pageSize = meta?.pageSize == null ? null : Number(meta.pageSize);
+    let payload = this.get();
+    const mismatch = payload && (
+      (meta && !this.isCompatible(payload, { mid, pageSize }))
+    );
+    if (!payload || mismatch) {
+      payload = {
+        mid,
+        pageSize,
+        savedAt: Date.now(),
+        folders: [],
+      };
+    } else if (meta) {
+      payload.mid = mid;
+      payload.pageSize = pageSize;
+    }
     let folder = payload.folders.find((f) => String(f.id) === String(folderId));
     if (!folder) {
       folder = { id: String(folderId), title: folderTitle || '', pages: {} };
@@ -1236,6 +1264,21 @@ function isRateLimitError(err) {
 // Rate-limit errors now get exponential backoff with an optional longer "cooldown"
 // window (B 站 usually lifts the wall after 1~3 minutes), while other errors keep
 // the original short retry behaviour.
+async function sleepWithController(ms, controller = null) {
+  if (ms <= 0) return;
+  if (!controller) {
+    await sleep(ms);
+    return;
+  }
+  const deadline = Date.now() + ms;
+  while (true) {
+    await controller.waitIfPaused();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    await sleep(Math.min(200, remaining));
+  }
+}
+
 async function retryOperation(
   fn,
   {
@@ -1248,6 +1291,7 @@ async function retryOperation(
     maxRateLimitBackoff = 30000,
     onRetry = null,            // ({ error, attempt, waitMs, rateLimited }) => void
     retryOnRateLimit = false,  // opt-in: only the export path wants to ride out a 412 wall
+    controller = null,
   } = {},
 ) {
   let attempt = 0;
@@ -1281,7 +1325,7 @@ async function retryOperation(
       if (onRetry) {
         try { onRetry({ error: err, attempt, waitMs, rateLimited }); } catch { /* observer must not break retry */ }
       }
-      if (waitMs > 0) await sleep(waitMs);
+      if (waitMs > 0) await sleepWithController(waitMs, controller);
     }
   }
 }
@@ -2309,6 +2353,7 @@ async function enrichZonesByPartitions(
 async function getFavVideos(
   mediaId,
   {
+    folderTitle = '',
     pageSize = 20,
     maxCount = Infinity,
     controller = null,
@@ -2348,13 +2393,14 @@ async function getFavVideos(
         rateLimitBackoff,
         maxRateLimitBackoff,
         retryOnRateLimit: true,
+        controller,
         onRetry: ({ error, attempt, waitMs, rateLimited }) => {
           if (onRateLimit) onRateLimit({ error, attempt, waitMs, rateLimited, page: pn });
         },
       });
       // Persist each page immediately: a later failure can never discard it.
       if (cache) {
-        try { cache.putPage(mediaId, '', pn, page.medias); } catch { /* cache must not break export */ }
+        try { cache.putPage(mediaId, folderTitle, pn, page.medias); } catch { /* cache must not break export */ }
       }
     }
 
@@ -3408,6 +3454,7 @@ async function scanMultipleFolders(
     if (controller) await controller.waitIfPaused();
     const folder = folders[i];
     const read = await getFavVideos(folder.id, {
+      folderTitle: folder.title || '',
       pageSize: settingsStore.get('fetchPageSize') || 20,
       maxCount: Infinity,
       controller,
@@ -3569,40 +3616,77 @@ async function exportAllFolders({
   onRateLimit = null,
 } = {}) {
   const targetFolders = folders && folders.length ? folders : await getUserFavLists(mid, { force: true });
-  let scanError = null;
+  const targetFolderMap = new Map(targetFolders.map((f) => [String(f.id), f]));
+  const pageSize = settingsStore.get('fetchPageSize') || 20;
+  const cacheMeta = { mid: mid == null ? '' : String(mid), pageSize };
 
+  let effectiveResume = Boolean(resume);
+  if (cache) {
+    const existing = cache.get?.() || null;
+    const hasMetaFields = existing && (existing.mid != null || existing.pageSize != null || existing.savedAt != null);
+    const compatible = !existing
+      ? false
+      : typeof cache.isCompatible === 'function' && (cache === favExportCache || hasMetaFields)
+        ? cache.isCompatible(existing, cacheMeta)
+        : true;
+    if (!resume || (existing && !compatible)) {
+      try { cache.clear?.(); } catch { /* ignore */ }
+      effectiveResume = false;
+    }
+  }
+
+  const scopedCache = cache
+    ? {
+        get: () => cache.get?.() || null,
+        getPages: (fid) => cache.getPages?.(fid) || null,
+        putPage: (fid, title, pn, medias) => cache.putPage(fid, title, pn, medias, cacheMeta),
+        clear: () => cache.clear?.(),
+      }
+    : null;
+
+  let scanError = null;
   let scanned = [];
   try {
     scanned = await scanMultipleFolders(targetFolders, {
       fetchDetails: includeDetails,
       useMainZone,
       controller,
-      cache,
-      resume,
+      cache: scopedCache,
+      resume: effectiveResume,
       rateLimitBackoff,
       maxRateLimitBackoff,
       onRateLimit,
       onProgress,
     });
   } catch (err) {
+    if (err?.message === 'TASK_CANCELLED') throw err;
     scanError = err;
     if (!partialOnError) throw err;
-    // Rebuild whatever was cached so already-fetched records are not lost.
+    // Rebuild only folders belonging to this export target so stale/other-account
+    // cache entries never leak into the partial file.
     const cached = cache ? cache.get() : null;
-    scanned = (cached?.folders || []).map((cf) => {
-      const original = targetFolders.find((f) => String(f.id) === String(cf.id));
-      const medias = Object.values(cf.pages || {}).flat();
-      return {
-        folder: original || { id: cf.id, title: cf.title || '收藏夹' },
-        videos: decorateFavVideos(medias, { folderId: cf.id, folderTitle: cf.title }),
-        _fromCache: true,
-      };
-    });
+    scanned = (cached?.folders || [])
+      .filter((cf) => targetFolderMap.has(String(cf.id)))
+      .map((cf) => {
+        const original = targetFolderMap.get(String(cf.id));
+        const orderedPages = typeof cache.getPages === 'function'
+          ? (cache.getPages(cf.id) || [])
+          : Object.keys(cf.pages || {})
+              .map((pn) => ({ pn: Number(pn), medias: cf.pages[pn] }))
+              .sort((a, b) => a.pn - b.pn);
+        const medias = orderedPages.flatMap((p) => (Array.isArray(p.medias) ? p.medias : []));
+        const resolvedTitle = original?.title || cf.title || '收藏夹';
+        return {
+          folder: original || { id: cf.id, title: resolvedTitle },
+          videos: decorateFavVideos(medias, { folderId: cf.id, folderTitle: resolvedTitle, useMainZone }),
+          _fromCache: true,
+        };
+      });
   }
 
   const allVideos = scanned.flatMap((s) => s.videos);
   try {
-    if (includeTags && allVideos.length) {
+    if (!scanError && includeTags && allVideos.length) {
       await readTagsForExport(allVideos, {
         controller,
         onProgress: (p) => {
@@ -3618,6 +3702,7 @@ async function exportAllFolders({
       });
     }
   } catch (err) {
+    if (err?.message === 'TASK_CANCELLED') throw err;
     if (!partialOnError) throw err;
     scanError = scanError || err;
   }
@@ -12580,11 +12665,12 @@ function mountFavAiPanel(panel, { view, getOwner, onRefreshFolders, onDataMutate
         includeTags: el('tags').checked,
         resume: true,
         partialOnError: true,
-        onRateLimit: ({ waitMs, page }) => {
-          progress.update(`触发 B 站限流，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
+        onRateLimit: ({ waitMs, page, rateLimited }) => {
+          const reason = rateLimited ? '触发 B 站限流' : '网络请求失败';
+          progress.update(`${reason}，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
         },
-        onProgress: ({ folderTitle, videoCurrent, videoTotal }) => {
-          progress.update(`读取 ${folderTitle || '视频标签'} ${videoCurrent}/${videoTotal}`, videoCurrent, videoTotal);
+        onProgress: ({ folderTitle, videoCurrent, videoTotal, fromCache }) => {
+          progress.update(`${fromCache ? '续传缓存 · ' : ''}读取 ${folderTitle || '视频标签'} ${videoCurrent}/${videoTotal}`, videoCurrent, videoTotal);
         },
       });
       await controller.waitIfPaused();
@@ -12623,11 +12709,12 @@ function mountFavAiPanel(panel, { view, getOwner, onRefreshFolders, onDataMutate
         includeTags: el('tags').checked,
         resume: true,
         partialOnError: true,
-        onRateLimit: ({ waitMs, page }) => {
-          progress.update(`触发 B 站限流，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
+        onRateLimit: ({ waitMs, page, rateLimited }) => {
+          const reason = rateLimited ? '触发 B 站限流' : '网络请求失败';
+          progress.update(`${reason}，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
         },
-        onProgress: ({ folderTitle, videoCurrent, videoTotal }) => {
-          progress.update(`读取 ${folderTitle || '视频标签'} ${videoCurrent}/${videoTotal}`, videoCurrent, videoTotal);
+        onProgress: ({ folderTitle, videoCurrent, videoTotal, fromCache }) => {
+          progress.update(`${fromCache ? '续传缓存 · ' : ''}读取 ${folderTitle || '视频标签'} ${videoCurrent}/${videoTotal}`, videoCurrent, videoTotal);
         },
       });
       await controller.waitIfPaused();
@@ -13645,8 +13732,9 @@ function mountFavManagerView(view, { getOwner, setHeaderTabs, setHeaderActions, 
         mid: await getOwner(), format, includeTags: el('tags').checked, controller,
         resume: true,
         partialOnError: true,
-        onRateLimit: ({ waitMs, page }) => {
-          progress.update(`触发 B 站限流，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
+        onRateLimit: ({ waitMs, page, rateLimited }) => {
+          const reason = rateLimited ? '触发 B 站限流' : '网络请求失败';
+          progress.update(`${reason}，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
         },
         onProgress: ({ folderTitle, videoCurrent, videoTotal, fromCache }) => {
           progress.update(`${fromCache ? '续传缓存 · ' : ''}${folderTitle || '读取标签'}`, videoCurrent, videoTotal);

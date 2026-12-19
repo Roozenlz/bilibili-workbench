@@ -214,6 +214,7 @@ export async function scanMultipleFolders(
     if (controller) await controller.waitIfPaused();
     const folder = folders[i];
     const read = await getFavVideos(folder.id, {
+      folderTitle: folder.title || '',
       pageSize: settingsStore.get('fetchPageSize') || 20,
       maxCount: Infinity,
       controller,
@@ -375,40 +376,77 @@ export async function exportAllFolders({
   onRateLimit = null,
 } = {}) {
   const targetFolders = folders && folders.length ? folders : await getUserFavLists(mid, { force: true });
-  let scanError = null;
+  const targetFolderMap = new Map(targetFolders.map((f) => [String(f.id), f]));
+  const pageSize = settingsStore.get('fetchPageSize') || 20;
+  const cacheMeta = { mid: mid == null ? '' : String(mid), pageSize };
 
+  let effectiveResume = Boolean(resume);
+  if (cache) {
+    const existing = cache.get?.() || null;
+    const hasMetaFields = existing && (existing.mid != null || existing.pageSize != null || existing.savedAt != null);
+    const compatible = !existing
+      ? false
+      : typeof cache.isCompatible === 'function' && (cache === favExportCache || hasMetaFields)
+        ? cache.isCompatible(existing, cacheMeta)
+        : true;
+    if (!resume || (existing && !compatible)) {
+      try { cache.clear?.(); } catch { /* ignore */ }
+      effectiveResume = false;
+    }
+  }
+
+  const scopedCache = cache
+    ? {
+        get: () => cache.get?.() || null,
+        getPages: (fid) => cache.getPages?.(fid) || null,
+        putPage: (fid, title, pn, medias) => cache.putPage(fid, title, pn, medias, cacheMeta),
+        clear: () => cache.clear?.(),
+      }
+    : null;
+
+  let scanError = null;
   let scanned = [];
   try {
     scanned = await scanMultipleFolders(targetFolders, {
       fetchDetails: includeDetails,
       useMainZone,
       controller,
-      cache,
-      resume,
+      cache: scopedCache,
+      resume: effectiveResume,
       rateLimitBackoff,
       maxRateLimitBackoff,
       onRateLimit,
       onProgress,
     });
   } catch (err) {
+    if (err?.message === 'TASK_CANCELLED') throw err;
     scanError = err;
     if (!partialOnError) throw err;
-    // Rebuild whatever was cached so already-fetched records are not lost.
+    // Rebuild only folders belonging to this export target so stale/other-account
+    // cache entries never leak into the partial file.
     const cached = cache ? cache.get() : null;
-    scanned = (cached?.folders || []).map((cf) => {
-      const original = targetFolders.find((f) => String(f.id) === String(cf.id));
-      const medias = Object.values(cf.pages || {}).flat();
-      return {
-        folder: original || { id: cf.id, title: cf.title || '收藏夹' },
-        videos: decorateFavVideos(medias, { folderId: cf.id, folderTitle: cf.title }),
-        _fromCache: true,
-      };
-    });
+    scanned = (cached?.folders || [])
+      .filter((cf) => targetFolderMap.has(String(cf.id)))
+      .map((cf) => {
+        const original = targetFolderMap.get(String(cf.id));
+        const orderedPages = typeof cache.getPages === 'function'
+          ? (cache.getPages(cf.id) || [])
+          : Object.keys(cf.pages || {})
+              .map((pn) => ({ pn: Number(pn), medias: cf.pages[pn] }))
+              .sort((a, b) => a.pn - b.pn);
+        const medias = orderedPages.flatMap((p) => (Array.isArray(p.medias) ? p.medias : []));
+        const resolvedTitle = original?.title || cf.title || '收藏夹';
+        return {
+          folder: original || { id: cf.id, title: resolvedTitle },
+          videos: decorateFavVideos(medias, { folderId: cf.id, folderTitle: resolvedTitle, useMainZone }),
+          _fromCache: true,
+        };
+      });
   }
 
   const allVideos = scanned.flatMap((s) => s.videos);
   try {
-    if (includeTags && allVideos.length) {
+    if (!scanError && includeTags && allVideos.length) {
       await readTagsForExport(allVideos, {
         controller,
         onProgress: (p) => {
@@ -424,6 +462,7 @@ export async function exportAllFolders({
       });
     }
   } catch (err) {
+    if (err?.message === 'TASK_CANCELLED') throw err;
     if (!partialOnError) throw err;
     scanError = scanError || err;
   }

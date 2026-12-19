@@ -724,8 +724,9 @@ export function mountFavManagerView(view, { getOwner, setHeaderTabs, setHeaderAc
         mid: await getOwner(), format, includeTags: el('tags').checked, controller,
         resume: true,
         partialOnError: true,
-        onRateLimit: ({ waitMs, page }) => {
-          progress.update(`触发 B 站限流，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
+        onRateLimit: ({ waitMs, page, rateLimited }) => {
+          const reason = rateLimited ? '触发 B 站限流' : '网络请求失败';
+          progress.update(`${reason}，第 ${page} 页将在 ${Math.round(waitMs / 1000)} 秒后自动重试…`);
         },
         onProgress: ({ folderTitle, videoCurrent, videoTotal, fromCache }) => {
           progress.update(`${fromCache ? '续传缓存 · ' : ''}${folderTitle || '读取标签'}`, videoCurrent, videoTotal);
